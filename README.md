@@ -1,4 +1,30 @@
-## You will also need to modify fprintd with [this patch](./libfprint/fprintd-load-store-persistent-data-from-device.patch).
+## fprintd support for the 06cb:00df (FS7605 PurePrint)
+
+This fork carries the `synatlsmoc` driver with 06cb:00df support.
+Upstream fprintd (the daemon that drives this driver) does not yet
+load/store the TLS-session pairing data, so it re-pairs on every session.
+For a persistent, continuous-use setup, patch your fprintd checkout with
+[fprintd-load-store-persistent-data-from-device.patch](./fprintd-load-store-persistent-data-from-device.patch):
+
+```sh
+git clone https://gitlab.freedesktop.org/libfprint/fprintd.git
+cd fprintd
+patch -p1 < /path/to/libfprint/fprintd-load-store-persistent-data-from-device.patch
+meson setup build -Dinstalled-tests=false
+ninja -C build
+```
+
+The patch makes fprintd load the persistent pairing data from its storage
+directory (`<prefix>/var/lib/fprint`, or the `STATE_DIRECTORY` systemd
+variable) before opening the device, and save the updated data after each
+session — so the sensor keeps its TLS session across fprintd restarts.
+
+The patch contains no biometric data or private keys — it is a source
+change to the fprintd daemon only.
+
+Don't forget to install libfprint from this fork before fprintd, and to
+re-enroll any fingerprints if you previously paired from a different stack.
+
 
 <div align="center">
 
