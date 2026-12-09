@@ -1,0 +1,218 @@
+diff --git a/src/device.c b/src/device.c
+index 340c327..be2e1eb 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -31,6 +31,7 @@
+ 
+ #include "fprintd-dbus.h"
+ #include "fprintd.h"
++#include "file_storage.h"
+ #include "storage.h"
+ 
+ #define VERIFY_STOP_DEVICE_WAIT 1 /* Seconds to wait for the device to complete */
+@@ -119,6 +120,9 @@ typedef struct
+   FprintDeviceAction     current_action;
+   GCancellable          *current_cancellable;
+   GDBusMethodInvocation *current_cancel_invocation;
++
++  /* whether persistent data was loaded from storage for this device */
++  gboolean               persistent_data_loaded;
+ } FprintDevicePrivate;
+ 
+ G_DEFINE_TYPE_WITH_CODE (FprintDevice, fprint_device,
+@@ -1081,6 +1085,76 @@ fprintd_device_authorize_user (FprintDevice          *rdev,
+   return TRUE;
+ }
+ 
++static void
++load_persistent_data (FprintDevice *rdev)
++{
++  FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
++  guchar *data = NULL;
++  gsize length = 0;
++  int r;
++
++  if (priv->persistent_data_loaded)
++    return;
++
++  r = file_storage_persistent_data_load (priv->dev, &data, &length);
++  if (r != 0)
++    {
++      if (r != -ENOENT)
++        g_warning ("Could not load persistent data from storage: %s",
++                   g_strerror (-r));
++      return;
++    }
++
++  if (length == 0)
++    return;
++
++  priv->persistent_data_loaded = TRUE;
++
++  /* Pass the stored pairing data to the device. The driver will use it to
++   * re-establish its session without re-pairing. */
++  {
++    GError *error = NULL;
++
++    if (!fp_device_set_persistent_data (priv->dev, data, length, &error))
++      {
++        g_warning ("Could not set persistent data on device: %s", error->message);
++        g_clear_error (&error);
++      }
++  }
++
++  g_free (data);
++}
++
++static void
++store_persistent_data (FprintDevice *rdev)
++{
++  FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
++  guchar *data = NULL;
++  gsize length = 0;
++  GError *error = NULL;
++
++  if (!fp_device_get_persistent_data (priv->dev, &data, &length, &error))
++    {
++      g_warning ("Could not retrieve persistent data from device: %s",
++                 error != NULL ? error->message : "unknown error");
++      g_clear_error (&error);
++      return;
++    }
++
++  if (length == 0)
++    {
++      /* No pairing data (e.g. driver does not support persistence). Make
++       * sure no outdated copy is left behind. */
++      file_storage_persistent_data_save (priv->dev, NULL, 0);
++      return;
++    }
++
++  if (file_storage_persistent_data_save (priv->dev, data, length) != 0)
++    g_warning ("Could not store persistent data in storage");
++
++  g_free (data);
++}
++
+ static gboolean
+ fprint_device_claim (FprintDBusDevice      *dbus_dev,
+                      GDBusMethodInvocation *invocation,
+@@ -1111,6 +1185,8 @@ fprint_device_claim (FprintDBusDevice      *dbus_dev,
+ 
+   g_debug ("user '%s' claiming the device: %d", session->username, priv->id);
+ 
++  load_persistent_data (rdev);
++
+   priv->current_action = ACTION_OPEN;
+   fp_device_open (priv->dev, NULL, (GAsyncReadyCallback) dev_open_cb, rdev);
+ 
+@@ -1144,6 +1220,8 @@ dev_close_cb (FpDevice *dev, GAsyncResult *res, void *user_data)
+       return;
+     }
+ 
++  store_persistent_data (rdev);
++
+   g_debug ("released device %d", priv->id);
+ 
+   fprint_dbus_device_complete_release (FPRINT_DBUS_DEVICE (rdev),
+diff --git a/src/file_storage.c b/src/file_storage.c
+index e12fe58..25a3947 100644
+--- a/src/file_storage.c
++++ b/src/file_storage.c
+@@ -366,3 +366,80 @@ file_storage_deinit (void)
+   g_clear_pointer (&storage_path, g_free);
+   return 0;
+ }
++
++static char *
++get_path_to_persistent_data (FpDevice *dev)
++{
++  return g_build_filename (get_storage_path (),
++                           fp_device_get_driver (dev),
++                           fp_device_get_device_id (dev),
++                           "persistent-data", NULL);
++}
++
++int
++file_storage_persistent_data_load (FpDevice  *dev,
++                                    guchar    **data,
++                                    gsize      *length)
++{
++  g_autofree char *path = get_path_to_persistent_data (dev);
++  g_autoptr(GError) err = NULL;
++
++  g_assert (data != NULL);
++  g_assert (length != NULL);
++
++  *data = NULL;
++  *length = 0;
++
++  if (!g_file_get_contents (path, (char **) data, length, &err))
++    {
++      int r = err != NULL ? err->code : G_FILE_ERROR_FAILED;
++      if (r == G_FILE_ERROR_NOENT)
++        {
++          g_debug ("file_storage_persistent_data_load(): no persistent data found at '%s'", path);
++          return -ENOENT;
++        }
++      g_debug ("file_storage_persistent_data_load(): could not read '%s': %s",
++               path, err != NULL ? err->message : "unknown error");
++      return -EIO;
++    }
++
++  return 0;
++}
++
++int
++file_storage_persistent_data_save (FpDevice  *dev,
++                                    const guchar *data,
++                                    gsize       length)
++{
++  g_autofree char *path = get_path_to_persistent_data (dev);
++  g_autofree char *dirpath = g_path_get_dirname (path);
++  g_autoptr(GError) err = NULL;
++  int r;
++
++  /* Nothing to store (e.g. pairing was never established): make sure an
++   * outdated copy is not left behind. */
++  if (length == 0)
++    {
++      g_unlink (path);
++      return 0;
++    }
++
++  r = g_mkdir_with_parents (dirpath, DIR_PERMS);
++  if (r < 0)
++    {
++      g_debug ("file_storage_persistent_data_save(): could not mkdir(\"%s\"): %s",
++               dirpath, g_strerror (r));
++      return r;
++    }
++
++  if (!g_file_set_contents (path, (const char *) data, length, &err))
++    {
++      g_debug ("file_storage_persistent_data_save(): could not save '%s': %s",
++               path, err != NULL ? err->message : "unknown error");
++      return -EIO;
++    }
++
++  g_debug ("file_storage_persistent_data_save(): saved '%s'", path);
++
++  return 0;
++}
+diff --git a/src/file_storage.h b/src/file_storage.h
+index 29e70df..70f9d7f 100644
+--- a/src/file_storage.h
++++ b/src/file_storage.h
+@@ -38,3 +38,11 @@ int file_storage_deinit (void);
+ GSList *file_storage_discover_prints (FpDevice   *dev,
+                                       const char *username);
+ GSList *file_storage_discover_users (void);
++
++int file_storage_persistent_data_load (FpDevice  *dev,
++                                        guchar    **data,
++                                        gsize      *length);
++
++int file_storage_persistent_data_save (FpDevice  *dev,
++                                        const guchar *data,
++                                        gsize       length);
