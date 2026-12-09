@@ -370,7 +370,7 @@ pkgconfig.generate(
     description: 'Generic C API for fingerprint reader access',
     version: meson.project_version(),
     libraries: libfprint,
-    requires: [gio_dep, gobject_dep],
+    requires: [gio_dep, gobject_dep, gusb_dep],
     subdirs: versioned_libname,
     filebase: versioned_libname,
 )
