@@ -134,6 +134,7 @@ static const FpIdEntry id_table[] = {
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00D6,
       .driver_data = SYNATLSMOC_DRIVER_DATA_HAS_LED, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00D8, },
+    { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00DF, },  /* FS7605 "PurePrint" (HP) */
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00E7, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00E9, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00EB, },
